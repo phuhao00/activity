@@ -1,0 +1,207 @@
+version: '3.8'
+
+services:
+  # 活动节点服务
+  activity-node:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: activity-node
+    ports:
+      - "8080:8080"
+      - "9090:9090"  # Prometheus metrics
+    environment:
+      - SERVER_PORT=:8080
+      - SERVER_HOST=0.0.0.0
+      - MONGODB_URI=mongodb://mongodb:27017
+      - MONGODB_DATABASE=activity_node
+      - REDIS_ADDR=redis:6379
+      - REDIS_PASSWORD=
+      - CONSUL_ADDR=consul:8500
+      - NATS_URL=nats://nats:4222
+      - METRICS_ENABLED=true
+      - METRICS_PORT=:9090
+      - LOG_LEVEL=info
+      - JWT_SECRET=your-jwt-secret-key-change-in-production
+    depends_on:
+      - mongodb
+      - redis
+      - consul
+      - nats
+    networks:
+      - activity-network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+  # MongoDB数据库
+  mongodb:
+    image: mongo:7.0
+    container_name: activity-mongodb
+    ports:
+      - "27017:27017"
+    environment:
+      - MONGO_INITDB_ROOT_USERNAME=admin
+      - MONGO_INITDB_ROOT_PASSWORD=password123
+      - MONGO_INITDB_DATABASE=activity_node
+    volumes:
+      - mongodb_data:/data/db
+      - ./scripts/mongo-init.js:/docker-entrypoint-initdb.d/mongo-init.js:ro
+    networks:
+      - activity-network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+  # Redis缓存
+  redis:
+    image: redis:7.0-alpine
+    container_name: activity-redis
+    ports:
+      - "6379:6379"
+    command: redis-server --appendonly yes --requirepass redis123
+    volumes:
+      - redis_data:/data
+    networks:
+      - activity-network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "--raw", "incr", "ping"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+
+  # Consul配置中心
+  consul:
+    image: consul:1.16
+    container_name: activity-consul
+    ports:
+      - "8500:8500"
+      - "8600:8600/udp"
+    command: >
+      consul agent -server -ui -node=server-1 -bootstrap-expect=1
+      -client=0.0.0.0 -data-dir=/consul/data
+    volumes:
+      - consul_data:/consul/data
+    networks:
+      - activity-network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "consul", "members"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+
+  # NATS消息队列
+  nats:
+    image: nats:2.10-alpine
+    container_name: activity-nats
+    ports:
+      - "4222:4222"
+      - "8222:8222"  # HTTP monitoring
+      - "6222:6222"  # Routing port for clustering
+    command: >
+      --http_port 8222
+      --cluster_name activity-cluster
+      --cluster nats://0.0.0.0:6222
+    networks:
+      - activity-network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:8222/healthz"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+
+  # Prometheus监控
+  prometheus:
+    image: prom/prometheus:v2.47.0
+    container_name: activity-prometheus
+    ports:
+      - "9091:9090"
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--web.console.libraries=/etc/prometheus/console_libraries'
+      - '--web.console.templates=/etc/prometheus/consoles'
+      - '--storage.tsdb.retention.time=200h'
+      - '--web.enable-lifecycle'
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    networks:
+      - activity-network
+    restart: unless-stopped
+    depends_on:
+      - activity-node
+
+  # Grafana可视化
+  grafana:
+    image: grafana/grafana:10.1.0
+    container_name: activity-grafana
+    ports:
+      - "3000:3000"
+    environment:
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_SECURITY_ADMIN_PASSWORD=admin123
+      - GF_USERS_ALLOW_SIGN_UP=false
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    networks:
+      - activity-network
+    restart: unless-stopped
+    depends_on:
+      - prometheus
+
+  # Nginx负载均衡器
+  nginx:
+    image: nginx:1.24-alpine
+    container_name: activity-nginx
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./nginx/conf.d:/etc/nginx/conf.d:ro
+      - nginx_logs:/var/log/nginx
+    networks:
+      - activity-network
+    restart: unless-stopped
+    depends_on:
+      - activity-node
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost/health"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+
+volumes:
+  mongodb_data:
+    driver: local
+  redis_data:
+    driver: local
+  consul_data:
+    driver: local
+  prometheus_data:
+    driver: local
+  grafana_data:
+    driver: local
+  nginx_logs:
+    driver: local
+
+networks:
+  activity-network:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.20.0.0/16
